@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"math/rand"
-	"net/http"
 	"net/url"
 	"regexp"
 	"sort"
@@ -16,6 +15,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	http "github.com/bogdanfinn/fhttp"
+	"github.com/bogdanfinn/tls-client"
+	"github.com/bogdanfinn/tls-client/profiles"
 )
 
 // Regex patterns for URL matching, Inertia data extraction and VixCloud player extraction.
@@ -54,7 +57,8 @@ func (e *UnityError) Error() string {
 // AnimeUnityClient implements the Provider interface for AnimeUnity.
 type AnimeUnityClient struct {
 	BaseURL        string
-	HTTP           *http.Client
+	HTTP           tls_client.HttpClient
+	httpClientErr  error
 	UserAgent      string
 	Concurrency    int
 	inertiaVersion string
@@ -65,12 +69,19 @@ var _ Provider = (*AnimeUnityClient)(nil)
 
 // NewAnimeUnityClient creates and configures a new AnimeUnityClient.
 func NewAnimeUnityClient() *AnimeUnityClient {
+	httpClient, clientErr := tls_client.NewHttpClient(
+		tls_client.NewNoopLogger(),
+		tls_client.WithTimeoutSeconds(30),
+		tls_client.WithClientProfile(profiles.Chrome_150),
+		tls_client.WithRandomTLSExtensionOrder(),
+		tls_client.WithCookieJar(tls_client.NewCookieJar()),
+	)
+
 	return &AnimeUnityClient{
-		BaseURL: "https://" + defaultAnimeUnityHost,
-		HTTP: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-		UserAgent:      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+		BaseURL:        "https://" + defaultAnimeUnityHost,
+		HTTP:           httpClient,
+		httpClientErr:  clientErr,
+		UserAgent:      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
 		Concurrency:    8,
 		inertiaVersion: defaultInertiaAppVersion,
 	}
@@ -124,10 +135,10 @@ func (c *AnimeUnityClient) getHeaders(referer string) http.Header {
 	h.Set("Accept", "application/json, text/html, */*")
 	h.Set("Accept-Language", "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7")
 	h.Set("DNT", "1")
-	h.Set("Connection", "keep-alive")
 	if referer != "" {
 		h.Set("Referer", referer)
 	}
+	h[http.HeaderOrderKey] = []string{"accept", "accept-language", "dnt", "referer", "user-agent"}
 	return h
 }
 
@@ -136,6 +147,12 @@ func (c *AnimeUnityClient) fetchWithRetries(ctx context.Context, targetURL strin
 }
 
 func (c *AnimeUnityClient) fetchWithRetriesHeaders(ctx context.Context, targetURL string, referer string, retries int, extraHeaders http.Header) (string, int, error) {
+	if c.httpClientErr != nil {
+		return "", 0, fmt.Errorf("impossibile inizializzare il client TLS AnimeUnity: %w", c.httpClientErr)
+	}
+	if c.HTTP == nil {
+		return "", 0, fmt.Errorf("client TLS AnimeUnity non configurato")
+	}
 	if retries < 1 {
 		retries = 3
 	}
@@ -182,12 +199,12 @@ func (c *AnimeUnityClient) fetchWithRetriesHeaders(ctx context.Context, targetUR
 			StatusCode: resp.StatusCode,
 		}
 
-		// Don't retry standard client errors like 404 or 409
-		if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict {
+		// Repeating forbidden or missing requests unchanged cannot resolve them.
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusConflict {
 			return string(body), resp.StatusCode, lastErr
 		}
 
-		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			time.Sleep(time.Duration(math.Pow(2, float64(attempt))*800+float64(rand.Intn(500))) * time.Millisecond)
 			continue
 		}
@@ -777,6 +794,12 @@ func (c *AnimeUnityClient) resolveVideoPlayableStream(ctx context.Context, host 
 
 // fetchEmbedURL retrieves the VixCloud embed URL using Inertia request or HTML fallback.
 func (c *AnimeUnityClient) fetchEmbedURL(ctx context.Context, host string, animeID int, slug string, videoID int) (string, error) {
+	if c.httpClientErr != nil {
+		return "", fmt.Errorf("impossibile inizializzare il client TLS AnimeUnity: %w", c.httpClientErr)
+	}
+	if c.HTTP == nil {
+		return "", fmt.Errorf("client TLS AnimeUnity non configurato")
+	}
 	videoURL := fmt.Sprintf("https://%s/anime/%d-%s/%d", host, animeID, slug, videoID)
 
 	// Step 1: Attempt fast Inertia request

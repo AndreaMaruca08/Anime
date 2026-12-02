@@ -9,7 +9,25 @@ import (
 	"testing"
 
 	"UpscalerCLI/streaming"
+
+	"github.com/bogdanfinn/tls-client"
+	"github.com/bogdanfinn/tls-client/profiles"
 )
+
+func newTestTLSClient(t *testing.T) tls_client.HttpClient {
+	t.Helper()
+	client, err := tls_client.NewHttpClient(
+		tls_client.NewNoopLogger(),
+		tls_client.WithTimeoutSeconds(10),
+		tls_client.WithClientProfile(profiles.Chrome_150),
+		tls_client.WithCookieJar(tls_client.NewCookieJar()),
+	)
+	if err != nil {
+		t.Fatalf("NewHttpClient() error = %v", err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
 
 func TestAnimeUnitySearchArchiveEndpointAndPagination(t *testing.T) {
 	const query = `one piece "red"`
@@ -53,7 +71,7 @@ func TestAnimeUnitySearchArchiveEndpointAndPagination(t *testing.T) {
 
 	client := streaming.NewAnimeUnityClient()
 	client.BaseURL = server.URL
-	client.HTTP = server.Client()
+	client.HTTP = newTestTLSClient(t)
 	got, err := client.Search(context.Background(), query)
 	if err != nil {
 		t.Fatalf("Search() error = %v", err)
@@ -77,6 +95,12 @@ func TestAnimeUnityDefaultHostIsCurrentDomain(t *testing.T) {
 	if client.BaseURL != "https://animeunity.cv" {
 		t.Fatalf("BaseURL = %q, want https://animeunity.cv", client.BaseURL)
 	}
+	if client.HTTP == nil {
+		t.Fatal("TLS client is nil")
+	}
+	if !strings.Contains(client.UserAgent, "Chrome/150.0.0.0") {
+		t.Fatalf("UserAgent = %q, want Chrome 150 to match the TLS profile", client.UserAgent)
+	}
 }
 
 func TestAnimeUnitySearchEmptyAndMalformedResponses(t *testing.T) {
@@ -88,7 +112,7 @@ func TestAnimeUnitySearchEmptyAndMalformedResponses(t *testing.T) {
 
 		client := streaming.NewAnimeUnityClient()
 		client.BaseURL = server.URL
-		client.HTTP = server.Client()
+		client.HTTP = newTestTLSClient(t)
 		got, err := client.Search(context.Background(), "  ")
 		if err != nil {
 			t.Fatalf("Search() error = %v", err)
@@ -107,7 +131,7 @@ func TestAnimeUnitySearchEmptyAndMalformedResponses(t *testing.T) {
 
 		client := streaming.NewAnimeUnityClient()
 		client.BaseURL = server.URL
-		client.HTTP = server.Client()
+		client.HTTP = newTestTLSClient(t)
 		if _, err := client.Search(context.Background(), "nana"); err == nil {
 			t.Fatal("Search() error = nil, want malformed JSON error")
 		}
@@ -121,9 +145,28 @@ func TestAnimeUnitySearchEmptyAndMalformedResponses(t *testing.T) {
 
 		client := streaming.NewAnimeUnityClient()
 		client.BaseURL = server.URL
-		client.HTTP = server.Client()
+		client.HTTP = newTestTLSClient(t)
 		if _, err := client.Search(context.Background(), "nana"); err == nil {
 			t.Fatal("Search() error = nil, want HTTP error")
+		}
+	})
+
+	t.Run("forbidden response is not retried", func(t *testing.T) {
+		requests := 0
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests++
+			http.Error(w, `{"error_code":1006,"retryable":false}`, http.StatusForbidden)
+		}))
+		defer server.Close()
+
+		client := streaming.NewAnimeUnityClient()
+		client.BaseURL = server.URL
+		client.HTTP = newTestTLSClient(t)
+		if _, err := client.Search(context.Background(), "nana"); err == nil {
+			t.Fatal("Search() error = nil, want HTTP error")
+		}
+		if requests != 1 {
+			t.Fatalf("forbidden request count = %d, want 1", requests)
 		}
 	})
 }
