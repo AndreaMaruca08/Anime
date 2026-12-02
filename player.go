@@ -917,7 +917,7 @@ func (p *PlayerTUI) runAllEpisodes(ctx context.Context, anime *streaming.Anime) 
 	items := make([]menuItem, len(episodes))
 	for i, ep := range episodes {
 		status := getLangDisplay(anime.Language)
-		if ep.StreamURL == "" {
+		if len(ep.Links) == 0 {
 			status = "non disp."
 		}
 		items[i] = menuItem{
@@ -942,12 +942,36 @@ func (p *PlayerTUI) runAllEpisodes(ctx context.Context, anime *streaming.Anime) 
 		lastSel = idx
 		ep := episodes[idx]
 		if ep.StreamURL == "" {
-			msg := "Stream non disponibile."
-			if ep.Err != nil {
-				msg = ep.Err.Error()
+			if len(ep.Links) == 0 {
+				p.showError("Non disponibile", "Nessun video disponibile per l'episodio "+ep.Number)
+				continue
 			}
-			p.showError("Non disponibile", msg)
-			continue
+
+			showLoading(fmt.Sprintf("Risoluzione link episodio %s [%s]...", ep.Number, getLangDisplay(anime.Language)))
+			resolved, err := p.client.GetEpisodes(ctx, anime, ep.Number)
+			if err != nil {
+				p.showError("Errore", err.Error())
+				continue
+			}
+
+			var selected *streaming.Episode
+			for i := range resolved {
+				if resolved[i].Number == ep.Number {
+					selected = &resolved[i]
+					break
+				}
+			}
+			if selected == nil || selected.StreamURL == "" {
+				msg := "Stream non disponibile."
+				if selected != nil && selected.Err != nil {
+					msg = selected.Err.Error()
+				}
+				p.showError("Non disponibile", msg)
+				continue
+			}
+
+			ep = *selected
+			episodes[idx] = ep
 		}
 		if quit := p.runQualityMenu(ep.StreamURL, ep.Number, anime); quit {
 			return true

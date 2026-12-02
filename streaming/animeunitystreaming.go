@@ -506,7 +506,7 @@ type unityEpisodeEntry struct {
 	primaryVid int
 }
 
-// GetEpisodes fetches episodes for an anime and resolves their playable stream URLs.
+// GetEpisodes fetches episode metadata and resolves streams only for explicitly requested episodes.
 func (c *AnimeUnityClient) GetEpisodes(ctx context.Context, anime *Anime, numbers ...string) ([]Episode, error) {
 	animeURL := validateURL(anime.URL)
 	host := extractHostDomain(animeURL)
@@ -727,13 +727,14 @@ func (c *AnimeUnityClient) GetEpisodes(ctx context.Context, anime *Anime, number
 		return epList[i].ep.Number < epList[j].ep.Number
 	})
 
-	// Concurrently resolve stream URLs
 	episodes := make([]Episode, len(epList))
 	for i := range epList {
 		episodes[i] = epList[i].ep
 	}
 
-	c.resolveStreams(ctx, host, animeID, slug, epList, episodes)
+	if len(numbers) > 0 {
+		c.resolveStreams(ctx, host, animeID, slug, epList, episodes)
+	}
 
 	return episodes, nil
 }
