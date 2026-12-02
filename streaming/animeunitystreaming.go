@@ -33,7 +33,7 @@ var (
 )
 
 const (
-	defaultAnimeUnityHost    = "animeunity.cx"
+	defaultAnimeUnityHost    = "animeunity.cv"
 	defaultBatchSize         = 120
 	defaultInertiaAppVersion = "8aa74ded7645fe64ee2d1a852c51b7bf"
 )
@@ -111,7 +111,8 @@ func extractHostDomain(rawURL string) string {
 		return defaultAnimeUnityHost
 	}
 	host := strings.TrimPrefix(parsed.Host, "www.")
-	if host == "animeunity.to" || host == "animeunity.co" {
+	switch host {
+	case "animeunity.to", "animeunity.co", "animeunity.cx", "animeunity.at":
 		return defaultAnimeUnityHost
 	}
 	return host
@@ -131,6 +132,10 @@ func (c *AnimeUnityClient) getHeaders(referer string) http.Header {
 }
 
 func (c *AnimeUnityClient) fetchWithRetries(ctx context.Context, targetURL string, referer string, retries int) (string, int, error) {
+	return c.fetchWithRetriesHeaders(ctx, targetURL, referer, retries, nil)
+}
+
+func (c *AnimeUnityClient) fetchWithRetriesHeaders(ctx context.Context, targetURL string, referer string, retries int, extraHeaders http.Header) (string, int, error) {
 	if retries < 1 {
 		retries = 3
 	}
@@ -150,6 +155,12 @@ func (c *AnimeUnityClient) fetchWithRetries(ctx context.Context, targetURL strin
 			return "", 0, err
 		}
 		req.Header = c.getHeaders(referer)
+		for name, values := range extraHeaders {
+			req.Header.Del(name)
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+		}
 
 		resp, err := c.HTTP.Do(req)
 		if err != nil {
@@ -217,62 +228,73 @@ type searchItem struct {
 	Variants      []searchItemVariant `json:"variants"`
 }
 
-type searchResponse struct {
-	Data    []searchItem `json:"data"`
-	Count   int          `json:"count"`
-	HasMore bool         `json:"hasMore"`
+type archiveSearchResponse struct {
+	CurrentPage int          `json:"current_page"`
+	LastPage    int          `json:"last_page"`
+	Total       int          `json:"total"`
+	Data        []searchItem `json:"data"`
 }
 
-// Search queries the AnimeUnity /api/search endpoint.
+// Search queries AnimeUnity's archive API and follows all result pages.
 func (c *AnimeUnityClient) Search(ctx context.Context, query string) ([]SearchResult, error) {
-	host := extractHostDomain(c.BaseURL)
-	searchURL := fmt.Sprintf("https://%s/api/search?q=%s", host, url.QueryEscape(query))
-
-	body, _, err := c.fetchWithRetries(ctx, searchURL, fmt.Sprintf("https://%s/", host), 3)
-	if err != nil {
-		return nil, err
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil, nil
 	}
 
-	var resp searchResponse
-	if err := json.Unmarshal([]byte(body), &resp); err != nil {
-		return nil, fmt.Errorf("impossibile interpretare la risposta di ricerca: %w", err)
-	}
-
+	baseURL := strings.TrimRight(c.BaseURL, "/")
 	var results []SearchResult
 	seen := make(map[string]bool)
-
-	for _, item := range resp.Data {
-		name := strings.TrimSpace(item.Title)
-		if name == "" && item.TitleIt != nil && strings.TrimSpace(*item.TitleIt) != "" {
-			name = strings.TrimSpace(*item.TitleIt)
-		}
-		if name == "" && item.TitleJa != nil && strings.TrimSpace(*item.TitleJa) != "" {
-			name = strings.TrimSpace(*item.TitleJa)
-		}
-		if name == "" {
-			name = strings.Title(strings.ReplaceAll(item.Slug, "-", " "))
+	for page := 1; ; page++ {
+		searchURL := baseURL + "/api/archive?" + url.Values{
+			"query": {query},
+			"page":  {strconv.Itoa(page)},
+		}.Encode()
+		body, _, err := c.fetchWithRetries(ctx, searchURL, baseURL+"/archive?query="+url.QueryEscape(query), 3)
+		if err != nil {
+			return nil, err
 		}
 
-		cover := ""
-		if item.Images.Poster != nil && *item.Images.Poster != "" {
-			cover = *item.Images.Poster
-		} else if item.Images.Cover != nil && *item.Images.Cover != "" {
-			cover = *item.Images.Cover
-		} else if item.Images.Banner != nil && *item.Images.Banner != "" {
-			cover = *item.Images.Banner
+		var resp archiveSearchResponse
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			return nil, fmt.Errorf("impossibile interpretare la risposta di ricerca: %w", err)
 		}
 
-		animeURL := fmt.Sprintf("https://%s/anime/%d-%s", host, item.ID, item.Slug)
-		if seen[animeURL] {
-			continue
-		}
-		seen[animeURL] = true
+		for _, item := range resp.Data {
+			name := strings.TrimSpace(item.Title)
+			if name == "" && item.TitleIt != nil {
+				name = strings.TrimSpace(*item.TitleIt)
+			}
+			if name == "" && item.TitleJa != nil {
+				name = strings.TrimSpace(*item.TitleJa)
+			}
+			if name == "" {
+				name = strings.Title(strings.ReplaceAll(item.Slug, "-", " "))
+			}
+			if name == "" || item.ID == 0 {
+				continue
+			}
 
-		results = append(results, SearchResult{
-			Name:  name,
-			URL:   animeURL,
-			Cover: cover,
-		})
+			animeURL := fmt.Sprintf("%s/anime/%d-%s", baseURL, item.ID, item.Slug)
+			if seen[animeURL] {
+				continue
+			}
+			seen[animeURL] = true
+
+			cover := ""
+			if item.Images.Poster != nil && *item.Images.Poster != "" {
+				cover = *item.Images.Poster
+			} else if item.Images.Cover != nil && *item.Images.Cover != "" {
+				cover = *item.Images.Cover
+			} else if item.Images.Banner != nil && *item.Images.Banner != "" {
+				cover = *item.Images.Banner
+			}
+			results = append(results, SearchResult{Name: name, URL: animeURL, Cover: cover})
+		}
+
+		if resp.LastPage == 0 || page >= resp.LastPage || len(resp.Data) == 0 {
+			break
+		}
 	}
 
 	return results, nil
