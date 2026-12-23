@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const (
@@ -20,6 +21,7 @@ var AppVersion = "v1.0.0"
 type Config struct {
 	AppVersion         string `json:"app_version"`
 	Preference         string `json:"server_preference"`
+	DownloadDir        string `json:"download_dir"`
 	LastEpisodeWatched LastEpisodeWatched
 	SavedAnime         []streaming.Anime
 }
@@ -66,6 +68,57 @@ func GetConfigFilePath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, configFileName), nil
+}
+
+// GetDesktopDir ritorna la cartella Desktop dell'utente in modo cross-platform:
+// - macOS/Linux: ~/Desktop (rispetta XDG_DESKTOP_DIR su Linux)
+// - Windows: %USERPROFILE%\Desktop
+func GetDesktopDir() string {
+	if runtime.GOOS == "linux" {
+		if xdg := os.Getenv("XDG_DESKTOP_DIR"); xdg != "" {
+			if p, err := filepath.Abs(xdg); err == nil {
+				return p
+			}
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return os.TempDir()
+	}
+	return filepath.Join(home, "Desktop")
+}
+
+// GetDownloadDir ritorna la directory da usare per i download.
+// Se è stata configurata una directory personalizzata valida, la restituisce;
+// altrimenti torna la cartella Desktop predefinito (nessun percorso hardcoded).
+func GetDownloadDir(cfg *Config) string {
+	if cfg != nil && cfg.DownloadDir != "" {
+		if err := ValidateDownloadDir(cfg.DownloadDir); err == nil {
+			return cfg.DownloadDir
+		}
+	}
+	return GetDesktopDir()
+}
+
+// ValidateDownloadDir verifica che un percorso sia una directory esistente,
+// accessibile e scrivibile.
+func ValidateDownloadDir(path string) error {
+	if path == "" {
+		return errors.New("directory non specificata")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("directory non accessibile: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New("il percorso specificato non è una directory")
+	}
+	test := filepath.Join(path, ".anime-download-write-test")
+	if err := os.WriteFile(test, []byte("write-test"), 0o644); err != nil {
+		return fmt.Errorf("directory non scrivibile: %w", err)
+	}
+	_ = os.Remove(test)
+	return nil
 }
 
 func LoadConfig() (*Config, error) {

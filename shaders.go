@@ -26,6 +26,12 @@ type QualityPreset struct {
 
 var QualityPresets = []QualityPreset{
 	{
+		ID:          0,
+		Name:        "NONE / RAW",
+		Description: "Nessuna elaborazione GPU, file grezzo salvato direttamente (nessuna shader)",
+		ShaderFiles: []string{},
+	},
+	{
 		ID:          1,
 		Name:        "FAST / LOW",
 		Description: "Leggero e veloce, ideale per GPU integrate o laptop a batteria",

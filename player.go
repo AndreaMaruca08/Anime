@@ -4,7 +4,12 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -206,8 +211,10 @@ func readLine(x, y int, fg, bg termbox.Attribute) string {
 }
 
 type menuItem struct {
-	label    string
-	subLabel string
+	label     string
+	subLabel  string
+	checkable bool // se true, la riga è una checkbox (es. "Download")
+	checked   bool // stato della checkbox
 }
 
 // azione: "select" | "back" | "quit"
@@ -261,7 +268,16 @@ func showMenu(title string, items []menuItem, startIndex int, extraHint string) 
 			// riempi la riga di sfondo
 			tbFill(0, y, w, ' ', rowFg, rowBg)
 
-			label := fmt.Sprintf("%s %s", prefix, item.label)
+			var label string
+			if item.checkable {
+				mark := " "
+				if item.checked {
+					mark = "x"
+				}
+				label = fmt.Sprintf("%s[%s] %s", prefix, mark, item.label)
+			} else {
+				label = fmt.Sprintf("%s %s", prefix, item.label)
+			}
 			tbPrint(1, y, rowFg, rowBg, label)
 			if item.subLabel != "" {
 				tbPrint(w-len([]rune(item.subLabel))-2, y, colMagenta, rowBg, item.subLabel)
@@ -302,6 +318,12 @@ func showMenu(title string, items []menuItem, startIndex int, extraHint string) 
 				return selected, "delete"
 			}
 			switch ev.Ch {
+			case ' ':
+				// Toggle della checkbox (indipendente dalla selezione qualità).
+				if items[selected].checkable {
+					items[selected].checked = !items[selected].checked
+				}
+				continue
 			case 'b', 'B':
 				return selected, "back"
 			case 'q', 'Q':
@@ -346,17 +368,17 @@ func showSearchScreen(providerName string, tui *PlayerTUI) (string, string) {
 		tbPrint(2, row, colRed, colDefault, prompt)
 		tbFill(2+len([]rune(prompt)), row, w-4-len([]rune(prompt)), '▁', colMagenta, colDefault)
 
-		tbDrawFooter("Enter cerca  I impostazioni  P preferiti  A aggiorna  Q esci")
+		tbDrawFooter("Enter cerca  I impostazioni  P preferiti  A aggiorna  D download  Q esci")
 		tbFlush()
 
 		query := readLine(2+len([]rune(prompt)), row, colWhite, colDefault)
 		if query == "" {
 			// controlla se è stato premuto ESC (readLine ritorna "" anche con ESC)
 			// In questo caso mostriamo di nuovo la schermata e catturiamo altri tasti
-			// Gestiamo I e Q con un evento dopo
+			// Gestiamo I/Q/P/A/D con un evento dopo
 			tbClear()
 			tbFlush()
-			// leggiamo un singolo evento per gestire I/Q
+			// leggiamo un singolo evento per gestire le scorciatoie
 			ev := termbox.PollEvent()
 			if ev.Type == termbox.EventKey {
 				switch ev.Ch {
@@ -368,6 +390,8 @@ func showSearchScreen(providerName string, tui *PlayerTUI) (string, string) {
 					return "", "favorites"
 				case 'a', 'A':
 					return "", "update"
+				case 'd', 'D':
+					return "", "downloads"
 				}
 				switch ev.Key {
 				case termbox.KeyEsc:
@@ -389,6 +413,9 @@ func showSearchScreen(providerName string, tui *PlayerTUI) (string, string) {
 		}
 		if lower == "a" {
 			return "", "update"
+		}
+		if lower == "d" {
+			return "", "downloads"
 		}
 		if lower == "/resume" {
 			ctx := context.Background()
@@ -469,6 +496,11 @@ func (p *PlayerTUI) Run() {
 			continue
 		case "settings":
 			if quit := p.runSettings(); quit {
+				return
+			}
+			continue
+		case "downloads":
+			if quit := p.runDownloadsLibrary(); quit {
 				return
 			}
 			continue
@@ -786,13 +818,13 @@ func (p *PlayerTUI) runAnimeMenu(ctx context.Context, anime *streaming.Anime) bo
 		items = append(items, menuItem{label: favLabel})
 
 		// indici logici
-		idxEpInput  := 0
-		idxEpList   := 1
-		idxLang     := -1 // non presente se !multiLang
-		idxFav      := 2
+		idxEpInput := 0
+		idxEpList := 1
+		idxLang := -1 // non presente se !multiLang
+		idxFav := 2
 		if multiLang {
 			idxLang = 2
-			idxFav  = 3
+			idxFav = 3
 		}
 
 		menuTitle := fmt.Sprintf("=== %s ===", anime.Name)
@@ -979,7 +1011,8 @@ func (p *PlayerTUI) runAllEpisodes(ctx context.Context, anime *streaming.Anime) 
 	}
 }
 
-// runQualityMenu — selezione qualità upscale
+// runQualityMenu — selezione qualità upscale.
+// In fondo aggiunge la riga "Download" (checkbox, indipendente dalla qualità).
 func (p *PlayerTUI) runQualityMenu(streamURL, epNum string, anime *streaming.Anime) bool {
 	items := make([]menuItem, len(QualityPresets))
 	for i, preset := range QualityPresets {
@@ -988,13 +1021,20 @@ func (p *PlayerTUI) runQualityMenu(streamURL, epNum string, anime *streaming.Ani
 			subLabel: preset.Description,
 		}
 	}
+	downloadIdx := len(items)
+	items = append(items, menuItem{
+		label:     "Download",
+		subLabel:  "Scarica invece di riprodurre (applica lo shader e salva)",
+		checkable: true,
+		checked:   false,
+	})
 
 	lastSel := 0
 	for {
 		idx, action := showMenu(
 			fmt.Sprintf("Qualità — Episodio %s", epNum),
 			items, lastSel,
-			"↑↓ naviga  Enter avvia mpv  B torna  Q esci",
+			"↑↓ naviga  Enter avvia  Space attiva/disattiva download  B torna  Q esci",
 		)
 		switch action {
 		case "quit":
@@ -1003,7 +1043,27 @@ func (p *PlayerTUI) runQualityMenu(streamURL, epNum string, anime *streaming.Ani
 			return false
 		}
 		lastSel = idx
+
+		// Enter sulla riga Download: toggle della checkbox (nessuna riproduzione/download diretto).
+		if idx == downloadIdx {
+			items[idx].checked = !items[idx].checked
+			continue
+		}
+
 		preset := &QualityPresets[idx]
+		downloadChecked := items[downloadIdx].checked
+
+		renderRes := RenderSource
+		if downloadChecked && len(preset.ShaderFiles) > 0 {
+			res, action := p.chooseRenderResolution(epNum)
+			switch action {
+			case "quit":
+				return true
+			case "back":
+				continue
+			}
+			renderRes = res
+		}
 
 		termbox.Close()
 
@@ -1015,17 +1075,27 @@ func (p *PlayerTUI) runQualityMenu(streamURL, epNum string, anime *streaming.Ani
 		err := SaveConfig(p.config)
 		if err != nil {
 			p.showError("Errore salvando le configurazioni per l'ultimo anime", err.Error())
+			// termbox è stato chiuso: lo reinizializziamo per poter continuare
+			if initErr := termbox.Init(); initErr != nil {
+				fmt.Fprintln(os.Stderr, "Impossibile reinizializzare termbox:", initErr)
+				os.Exit(1)
+			}
+			termbox.SetInputMode(termbox.InputEsc)
 			continue
 		}
 
 		fmt.Printf("\033[2J\033[H")
-		fmt.Printf("%s▶  Avvio mpv — Episodio %s — Preset: %s%s"+
-			"", Green, epNum, preset.Name, Reset)
-		play(streamURL, preset.ID)
-		fmt.Printf("%s■  Riproduzione terminata. Premi Invio per continuare...%s", Yellow, Reset)
+		if downloadChecked {
+			fmt.Printf("%s▶  Download — Episodio %s — Preset: %s — Risoluzione rendering: %s%s\n", Green, epNum, preset.Name, renderRes, Reset)
+			p.runDownload(streamURL, epNum, anime, preset, renderRes)
+		} else {
+			fmt.Printf("%s▶  Avvio mpv — Episodio %s — Preset: %s%s\n", Green, epNum, preset.Name, Reset)
+			play(streamURL, preset.ID)
+		}
+		fmt.Printf("%s■  Terminato. Premi Invio per continuare...%s", Yellow, Reset)
 		fmt.Scanln()
 
-		// Reinizializza termbox dopo mpv
+		// Reinizializza termbox dopo mpv / download
 		if err := termbox.Init(); err != nil {
 			fmt.Fprintln(os.Stderr, "Impossibile reinizializzare termbox:", err)
 			os.Exit(1)
@@ -1035,15 +1105,126 @@ func (p *PlayerTUI) runQualityMenu(streamURL, epNum string, anime *streaming.Ani
 	}
 }
 
-// runSettings — impostazioni provider
+// chooseRenderResolution chiede la risoluzione target del rendering di un
+// download: sorgente (rendering diretto) oppure box 2K/4K con proporzioni
+// invariate, come a schermo intero su un display di quella classe.
+func (p *PlayerTUI) chooseRenderResolution(epNum string) (RenderResolution, string) {
+	items := []menuItem{
+		{label: "Risoluzione sorgente", subLabel: "Rendering diretto, nessun upscale"},
+		{label: "2K (2560×1440)", subLabel: "Come a schermo intero su display 2K"},
+		{label: "4K (3840×2160)", subLabel: "Come a schermo intero su display 4K — file più grande, encode più lento"},
+	}
+	idx, action := showMenu(
+		fmt.Sprintf("Risoluzione rendering — Episodio %s", epNum),
+		items, 0,
+		"↑↓ naviga  Enter seleziona  B torna  Q esci",
+	)
+	if action != "select" {
+		return RenderSource, action
+	}
+	return RenderResolution(idx), action
+}
+
+// runDownload avvia download + rendering (applicazione shader) e salvataggio.
+// La UI di termine (progress bar) è già chiusa: l'avanzamento viene stampato su stdout.
+func (p *PlayerTUI) runDownload(streamURL, epNum string, anime *streaming.Anime, preset *QualityPreset, renderRes RenderResolution) {
+	shaderDir, err := ensureShaders()
+	if err != nil {
+		fmt.Printf("Attenzione: impossibile caricare gli shader (%v). Verranno usati i default di mpv se disponibili.\n", err)
+	}
+
+	mgr := NewDownloadManager(GetDownloadDir(p.config))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var lastPhase DownloadPhase
+	finalPath, err := mgr.Download(ctx, streamURL, anime.Name, epNum, preset, shaderDir, renderRes, func(pi ProgressInfo) {
+		// Throttle: ristampa quando cambia fase o a passi di 5% (o sempre se indeterminato).
+		show := pi.Phase != lastPhase || pi.Percent == nil
+		if pi.Percent != nil && int(*pi.Percent)%5 == 0 {
+			show = true
+		}
+		if show {
+			renderTerminalProgress(pi)
+			lastPhase = pi.Phase
+		}
+	})
+
+	fmt.Println() // chiude l'ultima riga di progresso
+	if err != nil {
+		fmt.Printf("%s✗  Download fallito: %v%s\n", Red, err, Reset)
+		return
+	}
+	fmt.Printf("%s✓  Salvato in: %s%s\n", Green, finalPath, Reset)
+}
+
+// terminalWidth restituisce la larghezza utile del terminale: ioctl su
+// stdout, poi la variabile COLUMNS, poi il fallback conservativo di 80.
+func terminalWidth() int {
+	if w := ioctlTerminalWidth(); w > 0 {
+		return w
+	}
+	if cols, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && cols > 0 {
+		return cols
+	}
+	return 80
+}
+
+// truncateRunes tronca s a al più max rune (le barre di progresso usano rune
+// a larghezza singola: █, ░, →).
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// renderTerminalProgress stampa una progress bar su stdout (aggiornata in-place con \r).
+// La riga viene troncata alla larghezza del terminale (meno una colonna):
+// se andasse a capo, il \r tornerebbe solo all'inizio dell'ultima riga
+// visiva e i pezzi precedenti si accumulerebbero a ogni aggiornamento.
+func renderTerminalProgress(pi ProgressInfo) {
+	const barWidth = 26
+	var bar, pctStr string
+	if pi.Percent != nil {
+		pct := int(*pi.Percent)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		filled := pct * barWidth / 100
+		bar = strings.Repeat("█", filled) + strings.Repeat("░", barWidth-filled)
+		pctStr = fmt.Sprintf("%3d%%", pct)
+	} else {
+		bar = strings.Repeat("░", barWidth)
+		pctStr = "  -%"
+	}
+	phaseLabel := strings.ToUpper(pi.Phase.String())
+	if pi.Phase == PhaseDone || pi.Phase == PhaseError || pi.Phase == PhaseCancelled {
+		fmt.Printf("%s [%s] %s  %s\n", phaseLabel, bar, pctStr, pi.Message)
+		return
+	}
+	line := fmt.Sprintf("%s [%s] %s  %s", phaseLabel, bar, pctStr, pi.Message)
+	fmt.Printf("\r\033[K%s", truncateRunes(line, terminalWidth()-1))
+}
+
+// runSettings — impostazioni provider e directory download
 func (p *PlayerTUI) runSettings() bool {
 	items := []menuItem{
 		{label: "Provider di streaming", subLabel: p.client.Name()},
+		{label: "Directory download", subLabel: GetDownloadDir(p.config)},
 	}
+	lastSel := 0
 	for {
 		idx, action := showMenu(
 			"=== Impostazioni ===",
-			items, 0,
+			items, lastSel,
 			"↑↓ naviga  Enter seleziona  B torna  Q esci",
 		)
 		switch action {
@@ -1052,14 +1233,138 @@ func (p *PlayerTUI) runSettings() bool {
 		case "back":
 			return false
 		}
-		_ = idx
-		// unica opzione: cambio provider
-		if quit := p.runSelectProvider(); quit {
-			return true
+		lastSel = idx
+		switch idx {
+		case 0:
+			// unica opzione: cambio provider
+			if quit := p.runSelectProvider(); quit {
+				return true
+			}
+			// aggiorna subLabel dopo cambio
+			items[0].subLabel = p.client.Name()
+		case 1:
+			if quit := p.runChooseDownloadDir(); quit {
+				return true
+			}
+			items[1].subLabel = GetDownloadDir(p.config)
 		}
-		// aggiorna subLabel dopo cambio
-		items[0].subLabel = p.client.Name()
 	}
+}
+
+// runChooseDownloadDir permette di scegliere la cartella destinazione dei download.
+func (p *PlayerTUI) runChooseDownloadDir() bool {
+	current := GetDownloadDir(p.config)
+	items := []menuItem{
+		{label: "Scegli con file picker", subLabel: "apri il selettore cartelle del sistema operativo"},
+		{label: "Inserisci percorso manualmente", subLabel: current},
+		{label: "Usa Desktop (predefinito)", subLabel: GetDesktopDir()},
+	}
+	idx, action := showMenu(
+		"=== Scegli directory download ===",
+		items, 0,
+		"↑↓ naviga  Enter seleziona  B torna",
+	)
+	if action != "select" {
+		return false
+	}
+
+	save := func(path string) bool {
+		if err := ValidateDownloadDir(path); err != nil {
+			p.showError("Directory non valida", err.Error())
+			return false
+		}
+		cfg, err := LoadConfig()
+		if err != nil {
+			cfg = DefaultConfig()
+		}
+		cfg.DownloadDir = path
+		if err := SaveConfig(cfg); err != nil {
+			p.showError("Errore salvataggio", err.Error())
+			return false
+		}
+		p.config = cfg
+		return true
+	}
+
+	switch idx {
+	case 0:
+		path, ok := chooseDirectoryNative()
+		if !ok || path == "" {
+			p.showError("Annullato", "Nessuna cartella scelta.")
+			return false
+		}
+		save(path)
+	case 1:
+		path := p.promptText("Percorso cartella download", current)
+		if path == "" {
+			return false
+		}
+		save(path)
+	case 2:
+		cfg, err := LoadConfig()
+		if err != nil {
+			cfg = DefaultConfig()
+		}
+		cfg.DownloadDir = ""
+		if err := SaveConfig(cfg); err != nil {
+			p.showError("Errore salvataggio", err.Error())
+			return false
+		}
+		p.config = cfg
+	}
+	return false
+}
+
+// promptText chiede una stringa all'utente tramite readLine (termbox già attivo).
+func (p *PlayerTUI) promptText(title, current string) string {
+	tbClear()
+	row := tbDrawHeader(0)
+	tbPrint(2, row, colMagenta, colDefault, title)
+	row += 2
+	tbPrint(2, row, colWhite, colDefault, current)
+	row++
+	tbDrawSeparator(row)
+	row++
+	prompt := "▶ "
+	tbPrint(2, row, colRed, colDefault, prompt)
+	tbDrawFooter("Enter conferma  Esc annulla")
+	tbFlush()
+	val := readLine(2+len([]rune(prompt)), row, colWhite, colDefault)
+	if val == "" {
+		return current
+	}
+	return val
+}
+
+// chooseDirectoryNative apre il file picker del sistema operativo (se disponibile).
+// Ritorna il percorso scelto e true se l'utente ha confermato.
+func chooseDirectoryNative() (string, bool) {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("osascript", "-e", `POSIX path of (choose folder with prompt "Scegli la cartella per i download dei video anime")`)
+	case "linux":
+		if _, err := exec.LookPath("zenity"); err == nil {
+			cmd = exec.Command("zenity", "--file-selection", "--directory", "--title", "Scegli la cartella per i download")
+		} else if _, err := exec.LookPath("kdialog"); err == nil {
+			cmd = exec.Command("kdialog", "--getexistingdirectory", os.Getenv("HOME"))
+		}
+	case "windows":
+		cmd = exec.Command("powershell", "-NoProfile", "-Command",
+			`Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.ShowDialog() -eq 'OK'; $f.SelectedPath`)
+	}
+	if cmd == nil {
+		return "", false
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	path := strings.TrimSpace(string(out))
+	if path == "" {
+		return "", false
+	}
+	return path, true
 }
 
 // runSelectProvider — scelta provider
@@ -1134,4 +1439,124 @@ func (p *PlayerTUI) showError(title, msg string) {
 	tbDrawFooter("Premi un tasto per continuare...")
 	tbFlush()
 	termbox.PollEvent()
+}
+
+// runDownloadsLibrary mostra la libreria dei video scaricati, organizzata per anime.
+// Legge il filesystem al volo (niente database, riflette file rimossi esternamente).
+func (p *PlayerTUI) runDownloadsLibrary() bool {
+	downloadDir := GetDownloadDir(p.config)
+	if err := ValidateDownloadDir(downloadDir); err != nil {
+		p.showError("Directory download", fmt.Sprintf("Non valida o inaccessibile: %v\nScegline un'altra in Impostazioni.", err))
+		return false
+	}
+
+	lastSel := 0
+	for {
+		grouped, err := groupedDownloadFiles(downloadDir)
+		if err != nil {
+			p.showError("Errore lettura", err.Error())
+			return false
+		}
+		if len(grouped) == 0 {
+			p.showError("Download", fmt.Sprintf("Nessun anime scaricato in:\n%s", downloadDir))
+			return false
+		}
+
+		animes := sortedKeys(grouped)
+		items := make([]menuItem, len(animes))
+		for i, a := range animes {
+			items[i] = menuItem{label: a, subLabel: fmt.Sprintf("%d episodio/i", len(grouped[a]))}
+		}
+
+		idx, action := showMenu(
+			fmt.Sprintf("◈ Video Scaricati — %s", downloadDir),
+			items, lastSel,
+			"↑↓ naviga  Enter episodi  B torna  Q esci",
+		)
+		switch action {
+		case "quit":
+			return true
+		case "back":
+			return false
+		case "delete":
+			// A livello anime non si elimina: si torna indietro.
+			continue
+		}
+		lastSel = idx
+		if quit := p.runDownloadEpisodes(downloadDir, animes[idx], grouped[animes[idx]]); quit {
+			return true
+		}
+	}
+}
+
+// runDownloadEpisodes mostra gli episodi di un anime scaricato (lettura del filesystem).
+func (p *PlayerTUI) runDownloadEpisodes(downloadDir, anime string, files []string) bool {
+	if len(files) == 0 {
+		reloaded, _ := groupedDownloadFiles(downloadDir)
+		files = reloaded[anime]
+		if len(files) == 0 {
+			p.showError("Nessun episodio", fmt.Sprintf("Nessun file per %s.", anime))
+			return false
+		}
+	}
+
+	type epFile struct {
+		name    string
+		episode string
+		quality string
+	}
+	meta := make([]epFile, len(files))
+	items := make([]menuItem, len(files))
+	for i, f := range files {
+		ep, q := parseDownloadFileName(f)
+		meta[i] = epFile{name: f, episode: ep, quality: q}
+		label := f
+		if ep != "" || q != "" {
+			label = fmt.Sprintf("%s  ·  ep %s  ·  %s", f, ep, q)
+		}
+		items[i] = menuItem{label: label, subLabel: f}
+	}
+
+	lastSel := 0
+	for {
+		idx, action := showMenu(
+			fmt.Sprintf("Episodi — %s", anime),
+			items, lastSel,
+			"↑↓ naviga  Enter dettagli  D elimina  B torna  Q esci",
+		)
+		switch action {
+		case "quit":
+			return true
+		case "back":
+			return false
+		case "delete":
+			target := filepath.Join(downloadDir, anime, meta[idx].name)
+			if err := os.Remove(target); err != nil {
+				p.showError("Errore eliminazione", err.Error())
+			} else {
+				// Ricarica dal filesystem (file rimosso riflesso immediatamente).
+				if quit := p.runDownloadEpisodes(downloadDir, anime, nil); quit {
+					return true
+				}
+				return false
+			}
+		}
+		lastSel = idx
+
+		m := meta[idx]
+		p.showError("Dettagli episodio", fmt.Sprintf(
+			"File: %s\nPercorso: %s\nAnime: %s\nEpisodio: %s\nQualità: %s",
+			m.name, filepath.Join(downloadDir, anime, m.name), anime, m.episode, m.quality,
+		))
+	}
+}
+
+// sortedKeys ritorna le chiavi di una mappa ordinate alfabeticamente.
+func sortedKeys(m map[string][]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
